@@ -1,10 +1,19 @@
 package main
 
 import (
+	"cmp"
+	"crypto/sha256"
+	"embed"
+	"encoding/hex"
 	"flag"
+	"fmt"
 	"html/template"
+	"io"
+	"io/fs"
 	"log"
+	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 
 	"hawx.me/code/ggg/handlers"
@@ -15,19 +24,29 @@ import (
 	"hawx.me/code/serve"
 )
 
+//go:embed web/static/filter.js web/static/highlight.js web/static/styles.css
+var staticFS embed.FS
+
+//go:embed web/template/*.gotmpl
+var templateFS embed.FS
+
 func main() {
 	var (
-		title   = flag.String("title", "ggg", "")
-		url     = flag.String("url", "http://localhost:8080", "")
-		me      = flag.String("me", "", "")
-		secret  = flag.String("secret", "plschange", "")
-		gitDir  = flag.String("git-dir", "./_git_repos", "")
-		dbPath  = flag.String("db", "./db", "")
-		port    = flag.String("port", "8080", "Port to run on")
-		socket  = flag.String("socket", "", "")
-		webPath = flag.String("web", "web", "")
+		title  = flag.String("title", cmp.Or(os.Getenv("TITLE"), "ggg"), "")
+		url    = flag.String("url", cmp.Or(os.Getenv("URL"), "http://localhost:8080"), "")
+		me     = flag.String("me", os.Getenv("ME"), "")
+		secret = flag.String("secret", os.Getenv("SECRET"), "")
+		gitDir = flag.String("git-dir", cmp.Or(os.Getenv("GITDIR"), "./_git_repos"), "")
+		dbPath = flag.String("db", cmp.Or(os.Getenv("DB"), "./db"), "")
+		port   = flag.String("port", cmp.Or(os.Getenv("PORT"), "8080"), "Port to run on")
+		socket = flag.String("socket", os.Getenv("SOCKET"), "")
 	)
 	flag.Parse()
+
+	if p := os.Getenv("SECRETPATH"); p != "" {
+		secretData, _ := os.ReadFile(p)
+		*secret = string(secretData)
+	}
 
 	sessions, err := indieauth.NewSessions(*secret, &indieauth.Config{
 		ClientID:    *url,
@@ -37,9 +56,38 @@ func main() {
 		log.Fatal(err)
 	}
 
-	templates, err := template.ParseGlob(*webPath + "/template/*.gotmpl")
+	staticRoot, _ := fs.Sub(staticFS, "web/static")
+
+	hash := sha256.New()
+	if err := fs.WalkDir(staticRoot, ".", func(path string, d fs.DirEntry, err error) error {
+		if d.IsDir() {
+			return nil
+		}
+
+		file, err := staticRoot.Open(path)
+		if err != nil {
+			return fmt.Errorf("open: %w", err)
+		}
+		defer file.Close()
+
+		if _, err := io.Copy(hash, file); err != nil {
+			return fmt.Errorf("copy: %w", err)
+		}
+
+		return nil
+	}); err != nil {
+		slog.Error("calculate hash", slog.Any("err", err))
+	}
+
+	staticHash := hex.EncodeToString(hash.Sum(nil))
+
+	templates, err := template.New("").
+		Funcs(template.FuncMap{
+			"staticHash": func() string { return staticHash },
+		}).
+		ParseFS(templateFS, "web/template/*.gotmpl")
 	if err != nil {
-		log.Fatal(err)
+		log.Fatal("could not load templates:", err)
 	}
 
 	db := repos.Open(*dbPath, *gitDir)
@@ -107,7 +155,14 @@ func main() {
 		http.Redirect(w, r, "/", http.StatusFound)
 	})
 
-	route.Handle("/public/*path", http.StripPrefix("/public", http.FileServer(http.Dir(*webPath+"/static"))))
+	route.Handle("/public/*path", immutable(http.StripPrefix("/public", http.FileServerFS(staticRoot))))
 
 	serve.Serve(*port, *socket, route.Default)
+}
+
+func immutable(next http.Handler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		next.ServeHTTP(w, r)
+	}
 }

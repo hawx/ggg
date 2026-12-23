@@ -14,4 +14,3 @@ Features:
 - Public repos over http
 - Create / edit / delete repos
 - Private repos (not over http)
-- Import from GitHub (`go get hawx.me/code/ggg/cmd/ggg-import-github`)
